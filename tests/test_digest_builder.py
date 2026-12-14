@@ -15,9 +15,11 @@ guarantees the task calls out:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 
+import numpy as np
 import pytest
 from sqlalchemy.engine import Connection, Engine
 
@@ -32,6 +34,7 @@ from signalweek.digest.builder import (
     refresh_item_render_fields,
 )
 from signalweek.ingest.classify import CATEGORIES
+from signalweek.ingest.embed import MODEL_DIM, to_blob
 from signalweek.sources import (
     clusters_table,
     issues_table,
@@ -1168,3 +1171,91 @@ def test_lab_stories_clear_the_gate_but_locked_query_feeds_do_not(
     assert "Investing in the public benefit" in headlines
     assert "Kahn v. Anthropic PBC" in headlines
     assert not any("Civil Rights" in h or "Social Security" in h for h in headlines)
+
+
+def _unit(angle: float) -> bytes:
+    """A unit headline vector; two of them have cosine ``cos(a1 - a2)``."""
+    vector = np.zeros(MODEL_DIM, dtype=np.float32)
+    vector[0], vector[1] = math.cos(angle), math.sin(angle)
+    return to_blob(vector)
+
+
+def _seed_embedded_story(
+    conn: Connection, *, source_id: int, url: str, headline: str, angle: float, category: str
+) -> None:
+    raw_id = _insert_raw_item(conn, source_id=source_id, url=url, title=headline)
+    conn.execute(
+        raw_items_table.update()
+        .where(raw_items_table.c.id == raw_id)
+        .values(title_embedding=_unit(angle))
+    )
+    _insert_cluster(conn, primary_url=url, canonical_headline=headline, category=category)
+
+
+def test_near_duplicate_headlines_in_one_issue_merge_into_one_item(
+    curated_engine: Engine,
+) -> None:
+    """Two outlets paraphrasing one event below the ingest threshold (AIC-23209)."""
+    # cos(0.65) ~= 0.80: under the 0.85 clustering bar, over the in-issue bar.
+    with curated_engine.begin() as conn:
+        tc = _insert_source(conn, url="https://techcrunch.com/feed/", category_hint=None)
+        verge = _insert_source(conn, url="https://www.theverge.com/rss/ai.xml", category_hint=None)
+        _seed_embedded_story(
+            conn,
+            source_id=tc,
+            url="https://techcrunch.com/nyt-sues-spacexai",
+            headline="The New York Times sues SpaceXAI over AI training on its work",
+            angle=0.0,
+            category="lawsuits_policy",
+        )
+        _seed_embedded_story(
+            conn,
+            source_id=verge,
+            url="https://www.theverge.com/nyt-sues-spacex-grok",
+            headline="New York Times sues SpaceX over Grok AI copyright infringement",
+            angle=0.65,
+            category="lawsuits_policy",
+        )
+        # cos(1.2) ~= 0.36: a different story stays its own item.
+        _seed_embedded_story(
+            conn,
+            source_id=verge,
+            url="https://www.theverge.com/doj-chip-smuggling",
+            headline="DOJ links Megaspeed to alleged Nvidia AI chip smuggling",
+            angle=1.2,
+            category="lawsuits_policy",
+        )
+
+    with curated_engine.begin() as conn:
+        result = build_issue(conn, now=NOW, min_items=1)
+        rows = conn.execute(
+            items_table.select().where(items_table.c.issue_id == result.issue_id)
+        ).all()
+
+    assert result.total_items == 2
+    assert result.merged_duplicates == 1
+    nyt = [r for r in rows if "New York Times" in r.headline]
+    assert len(nyt) == 1
+    assert len(nyt[0].extra_source_urls) == 1
+
+
+def test_headlines_without_embeddings_skip_the_near_duplicate_check(
+    curated_engine: Engine,
+) -> None:
+    with curated_engine.begin() as conn:
+        s = _insert_source(conn, url="https://www.theverge.com/rss/ai.xml", category_hint=None)
+        for slug in ("a", "b"):
+            url = f"https://www.theverge.com/nyt-sues-openai-{slug}"
+            _insert_raw_item(conn, source_id=s, url=url, title="NYT sues OpenAI over AI")
+            _insert_cluster(
+                conn,
+                primary_url=url,
+                canonical_headline="NYT sues OpenAI over AI",
+                category="lawsuits_policy",
+            )
+
+    with curated_engine.begin() as conn:
+        result = build_issue(conn, now=NOW, min_items=1)
+
+    assert result.total_items == 2
+    assert result.merged_duplicates == 0

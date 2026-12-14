@@ -25,6 +25,18 @@ AI/ML category lists and the labs' own sites pass as-is. The AI-query docket
 and Federal Register feeds do not: they are full-text searches, so a Medicare
 fee rule that mentions AI once in its body still comes back.
 
+Near-duplicates within an issue: ingest clustering merges headlines at cosine
+similarity >= 0.85 (spec criterion 10), which two outlets paraphrasing one
+event can fall short of ("New York Times sues Elon Musk's SpaceX over Grok
+copyright infringement" vs "The New York Times sues SpaceXAI for allegedly
+training Grok on its copyrighted work" scores 0.78). Lowering that threshold
+globally merges distinct stories (separate lawsuits against one company,
+opposite turns in one saga). Within the ~25 items of a single issue the bar can
+be lower: a candidate whose stored headline embedding reaches
+:data:`ISSUE_DUPLICATE_THRESHOLD` against an already-picked item is folded into
+that item (its outlets become extra sources) and the next candidate takes the
+slot.
+
 Hold guard: an issue built with fewer than ``min_items`` total items is
 recorded as ``status='held'`` and never marked published. Callers can
 inspect it and decide whether to fill the slot manually. A held issue's
@@ -49,10 +61,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlsplit
 
+import numpy as np
 from sqlalchemy import and_, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
+from signalweek.ingest import embed as _embed
 from signalweek.ingest.canonical import canonicalize_url
 from signalweek.ingest.classify import (
     CATEGORIES,
@@ -89,6 +103,11 @@ DEFAULT_LOOKBACK_DAYS = 7
 
 # How many recently-published issues participate in cross-issue URL dedup.
 DEFAULT_DEDUP_WINDOW_ISSUES = 12
+
+# Two picked items whose headlines are at least this similar are one story told
+# twice. On every issue published through 2026-12-14, all item pairs at or above
+# 0.70 were true duplicates.
+ISSUE_DUPLICATE_THRESHOLD = 0.75
 
 # Spec criterion 8: the "what happened" body is at most 40 words.
 WHAT_HAPPENED_MAX_WORDS = 40
@@ -135,7 +154,8 @@ class BuildResult:
     :func:`publish_issue`. ``items_per_category`` records how many items landed in
     each of the five fixed buckets; ``rejected_by_dedup`` counts candidate
     clusters dropped by the 12-week URL dedup guard and ``rejected_off_beat``
-    those dropped as not AI-industry news.
+    those dropped as not AI-industry news; ``merged_duplicates`` counts
+    candidates folded into an already-picked item as the same story.
     """
 
     issue_id: int
@@ -145,6 +165,7 @@ class BuildResult:
     items_per_category: dict[str, int] = field(default_factory=dict)
     rejected_by_dedup: int = 0
     rejected_off_beat: int = 0
+    merged_duplicates: int = 0
     candidates_considered: int = 0
 
 
@@ -224,12 +245,28 @@ def build_issue(
 
     ranked = rank_clusters(inputs, now=now, weights=weights)
 
+    vectors = _load_headline_vectors(connection, {r.primary_url for r in inputs})
     picked: list[RankedCluster] = []
+    picked_vectors: list[tuple[np.ndarray, int]] = []
     per_category_count: dict[str, int] = {cat: 0 for cat in CATEGORIES}
+    merged = 0
     for category in CATEGORIES:
-        top = ranked[category][:top_n_per_category]
-        per_category_count[category] = len(top)
-        picked.extend(top)
+        for candidate in ranked[category]:
+            if per_category_count[category] >= top_n_per_category:
+                break
+            vector = vectors.get(candidate.primary_url)
+            twin = _near_duplicate(vector, picked_vectors)
+            if twin is not None:
+                sources_by_cluster[twin] = [
+                    *sources_by_cluster.get(twin, ()),
+                    *sources_by_cluster.get(candidate.cluster_id, ()),
+                ]
+                merged += 1
+                continue
+            picked.append(candidate)
+            per_category_count[category] += 1
+            if vector is not None:
+                picked_vectors.append((vector, candidate.cluster_id))
 
     total = len(picked)
     if total < min_items:
@@ -256,6 +293,7 @@ def build_issue(
         items_per_category=per_category_count,
         rejected_by_dedup=rejected,
         rejected_off_beat=off_beat,
+        merged_duplicates=merged,
         candidates_considered=len(cluster_rows),
     )
 
@@ -305,6 +343,16 @@ def _is_on_beat(headline: str, primary_url: str, anchor: _Anchor | None) -> bool
         or (anchor is not None and anchor.scoped)
     )
     return is_ai_relevant(headline, lead, scoped=scoped)
+
+
+def _near_duplicate(vector: np.ndarray | None, picked: list[tuple[np.ndarray, int]]) -> int | None:
+    """Cluster id of the picked item whose headline is closest to ``vector``,
+    if it reaches :data:`ISSUE_DUPLICATE_THRESHOLD`."""
+    if vector is None or not picked:
+        return None
+    sims = [float(other @ vector) for other, _ in picked]
+    best = max(range(len(sims)), key=sims.__getitem__)
+    return picked[best][1] if sims[best] >= ISSUE_DUPLICATE_THRESHOLD else None
 
 
 def _ensure_no_existing_issue(connection: Connection, week_of: date) -> None:
@@ -434,6 +482,28 @@ def _load_cluster_sources(
             )
         )
     return grouped
+
+
+def _load_headline_vectors(connection: Connection, primary_urls: set[str]) -> dict[str, np.ndarray]:
+    """Stored headline embedding of each primary URL's anchor raw_item.
+
+    URLs whose anchor has not been embedded yet are left out; they simply
+    skip the in-issue near-duplicate check.
+    """
+    if not primary_urls:
+        return {}
+    rows = connection.execute(
+        select(raw_items_table.c.url, raw_items_table.c.title_embedding)
+        .where(
+            raw_items_table.c.url.in_(primary_urls),
+            raw_items_table.c.title_embedding.is_not(None),
+        )
+        .order_by(raw_items_table.c.first_seen_at.asc(), raw_items_table.c.id.asc())
+    ).all()
+    vectors: dict[str, np.ndarray] = {}
+    for row in rows:
+        vectors.setdefault(row.url, _embed.from_blob(row.title_embedding))
+    return vectors
 
 
 @dataclass(frozen=True)
