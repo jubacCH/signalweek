@@ -6,8 +6,7 @@
 <p class="issue__eyebrow">
 <span class="dot" aria-hidden="true"></span>
 <span class="issue__issue-no">No.&nbsp;{{ '%02d' % week_of.isocalendar()[1] }}&thinsp;/&thinsp;{{ week_of.year }}</span>
-<span class="issue__eyebrow-sep" aria-hidden="true">&middot;</span>
-<span>Week of {{ week_of.strftime('%B %d, %Y') }}</span>
+<span class="issue__eyebrow-week">Week of {{ week_of.strftime('%B %d, %Y') }}</span>
 </p>
 <hgroup>
 <h1>The week in AI</h1>
@@ -56,7 +55,7 @@
 <li>
 <a class="issue__item-title" href="{{ item.primary_url }}" rel="noopener">{{ item.headline }}</a>
 {% if item.source_name or item.source_published_at %}
-<p class="issue__item-byline">{% if item.source_name %}<span class="issue__item-source">{{ item.source_name }}</span>{% endif %}{% if item.source_name and item.source_published_at %}<span class="issue__item-sep" aria-hidden="true">&middot;</span>{% endif %}{% if item.source_published_at %}<time class="issue__item-date" datetime="{{ item.source_published_at.isoformat() }}">{{ item.source_published_at.date().isoformat() }}</time>{% endif %}</p>
+<p class="issue__item-byline">{% if item.source_name %}<span class="issue__item-source">{{ item.source_name }}</span>{% endif %}{% if item.source_published_at %}<time class="issue__item-date{% if item.source_name %} issue__item-date--sep{% endif %}" datetime="{{ item.source_published_at.isoformat() }}">{{ item.source_published_at.date().isoformat() }}</time>{% endif %}</p>
 {% endif %}
 {% if item.summary %}<p class="issue__item-summary">{{ item.summary }}</p>{% endif %}
 {% if item.extra_sources %}

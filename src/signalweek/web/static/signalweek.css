@@ -526,7 +526,7 @@ article {
   padding: .05rem .5rem; border-radius: 999px;
   font-variant-numeric: tabular-nums; letter-spacing: .06em;
 }
-.issue__eyebrow-sep { color: var(--sw-line); }
+.issue__eyebrow-week::before { content: "\00B7\0020"; color: var(--sw-line); }
 .issue__head hgroup h1 {
   font-size: clamp(2rem, 5vw, 3rem); letter-spacing: -.02em; margin-bottom: .4rem;
 }
@@ -631,7 +631,7 @@ article {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: .45rem;
 }
 .issue__item-source { color: var(--sw-muted); }
-.issue__item-sep { color: var(--sw-line); }
+.issue__item-date--sep::before { content: "\00B7\0020"; color: var(--sw-line); }
 .issue__item-summary {
   margin: .35rem 0 0; color: var(--sw-muted); font-size: .96rem; line-height: 1.55;
   max-width: 55ch;
